@@ -1,0 +1,8 @@
+streamlit>=1.40
+pandas>=2.1
+numpy>=1.26
+pyarrow>=14
+plotly>=5.20
+anthropic>=0.40
+kagglehub>=0.2
+pytest>=8

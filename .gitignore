@@ -1,0 +1,16 @@
+# Raw Kaggle CSVs (~65 MB): download them with scripts/download_data.py
+data/raw/*.csv
+# data/processed/ IS committed (≈14 MB) so the app runs right after cloning
+# and on Streamlit Community Cloud. Data license: CC BY-NC-SA 4.0 (see README).
+
+# Secrets
+.env
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+.ipynb_checkpoints/
