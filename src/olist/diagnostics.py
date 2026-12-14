@@ -145,3 +145,93 @@ def freight_by_state(fact: pd.DataFrame, min_items: int = 300) -> pd.DataFrame:
                                            revenue=("revenue", "sum")).reset_index()
     s["freight_ratio"] = s["freight"] / s["revenue"]
     return s[s["items"] >= min_items].sort_values("freight_ratio", ascending=False)
+
+
+# --------------------------------------------------------------------------- automatic detection
+def month_story(monthly: pd.DataFrame, panel: pd.DataFrame, month: pd.Timestamp) -> dict:
+    """Three-step explanation of one month: condition, trigger, context."""
+    m = monthly.set_index("month")
+    row = m.loc[month]
+    prev = month - pd.offsets.MonthBegin(1)
+    d = revenue_change_decomposition(monthly, month)
+    mom = row["revenue"] / m.loc[prev, "revenue"] - 1 if prev in m.index else np.nan
+    movers = category_contribution(panel, month, top=3) if prev in m.index else pd.DataFrame()
+    driver = ("jumlah pesanan" if d and abs(d["effect_orders"]) >= abs(d["effect_revenue_per_order"])
+              else "nilai per pesanan")
+    top_cat = movers.iloc[0] if len(movers) else None
+    trig_title = (f"Didorong oleh {driver}" if d else "Bulan pertama data")
+    trig_text = ""
+    if d:
+        trig_text = (f"Efek jumlah pesanan {d['effect_orders']:+,.0f} BRL, efek nilai per pesanan "
+                     f"{d['effect_revenue_per_order']:+,.0f} BRL.")
+        if top_cat is not None:
+            trig_text += f" Kategori paling berpengaruh: {top_cat['category']} ({top_cat['delta']:+,.0f} BRL)."
+    avg_late, avg_rev = monthly["late_rate"].mean(), monthly["review"].mean()
+    ctx_bits = []
+    if month.month == 11:
+        ctx_bits.append("November adalah bulan Black Friday, saat permintaan e-commerce memuncak.")
+    ctx_bits.append(f"Keterlambatan {row['late_rate']:.1%} (rata-rata {avg_late:.1%}) dan rating "
+                    f"{row['review']:.2f} (rata-rata {avg_rev:.2f}).")
+    if row["late_rate"] > avg_late * 1.5:
+        ctx_title = "Logistik sedang kewalahan"
+    elif month.month == 11:
+        ctx_title = "Musim belanja Black Friday"
+    elif row["review"] >= avg_rev:
+        ctx_title = "Layanan dalam kondisi baik"
+    else:
+        ctx_title = "Kepuasan pelanggan di bawah rata-rata"
+    return {
+        "condition_title": f"{month:%B %Y}",
+        "condition_text": (f"Omzet BRL {row['revenue']:,.0f}"
+                           + (f" ({mom:+.1%} dibanding bulan sebelumnya)" if not np.isnan(mom) else "")
+                           + f", dari {int(row['orders']):,} pesanan."),
+        "trigger_title": trig_title, "trigger_text": trig_text,
+        "context_title": ctx_title, "context_text": " ".join(ctx_bits),
+    }
+
+
+def detect_anomalies(monthly: pd.DataFrame, panel: pd.DataFrame, top: int = 6) -> pd.DataFrame:
+    """Months where a KPI deviates most from normal, each with an automatic diagnosis."""
+    m = monthly.copy().reset_index(drop=True)
+    m["rev_mom"] = m["revenue"].pct_change()
+    avg_orders = m["orders"].mean()
+    checks = [
+        ("rev_mom", 1, "Omzet melonjak"), ("rev_mom", -1, "Omzet anjlok"),
+        ("late_rate", 1, "Telat tinggi"), ("review", -1, "Rating turun"),
+        ("freight_ratio", 1, "Ongkir mahal"),
+    ]
+    rows = []
+    for col, sign, label in checks:
+        s = m[col]
+        base = s
+        if col == "rev_mom":  # first months are data-collection ramp-up, not real anomalies
+            base = s[m["month"] >= pd.Timestamp("2017-04-01")]
+        z = (s - base.mean()) / base.std()
+        ok = (sign * z) > 1.2
+        if col == "rev_mom":
+            ok &= m["month"] >= pd.Timestamp("2017-04-01")
+        for i in m.index[ok]:
+            r = m.loc[i]
+            mth = r["month"]
+            if col == "rev_mom":
+                d = revenue_change_decomposition(monthly, mth)
+                drv = "jumlah pesanan" if abs(d["effect_orders"]) >= abs(d["effect_revenue_per_order"]) else "nilai per pesanan"
+                cc = category_contribution(panel, mth, top=1)
+                why = (f"Omzet {r['rev_mom']:+.0%} dibanding bulan sebelumnya, terutama karena {drv}. "
+                       f"Kategori paling berpengaruh: {cc.iloc[0]['category']}.")
+                if mth.month == 11:
+                    why += " Bertepatan dengan Black Friday."
+            elif col == "late_rate":
+                why = (f"{r['late_rate']:.0%} pesanan telat (rata-rata {m['late_rate'].mean():.0%}). Volume "
+                       f"{int(r['orders']):,} pesanan, {r['orders'] / avg_orders - 1:+.0%} dari rata-rata bulanan, "
+                       "sehingga kapasitas pengiriman tertekan.")
+            elif col == "review":
+                why = (f"Rating rata-rata {r['review']:.2f} (normalnya {m['review'].mean():.2f}). Di bulan yang sama "
+                       f"{r['late_rate']:.0%} pesanan telat, penyebab utama rating buruk.")
+            else:
+                why = (f"Ongkir {r['freight_ratio']:.1%} dari harga barang (rata-rata {m['freight_ratio'].mean():.1%}). "
+                       "Pembeli membayar lebih mahal untuk pengiriman.")
+            rows.append({"month": mth, "label": label, "score": abs(z[i]), "revenue": r["revenue"],
+                         "late_rate": r["late_rate"], "review": r["review"], "diagnosis": why})
+    out = pd.DataFrame(rows).sort_values("score", ascending=False).head(top)
+    return out.reset_index(drop=True)

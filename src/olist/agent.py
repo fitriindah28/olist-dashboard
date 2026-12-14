@@ -252,7 +252,8 @@ def rule_based_recommendations(ctx: DataContext) -> AgentResult:
     lo, hi = ctx.elasticity.ci("late_rate")
     late_note = " (efek ke omzet belum signifikan secara statistik; manfaat utamanya di rating)" if lo < 0 < hi else ""
 
-    text = f"""## Keputusan yang direkomendasikan
+    fcast["target_month"] = pd.Timestamp(fcast["target_month"]).strftime("%b %Y")
+    text = f"""#### Keputusan yang direkomendasikan
 *(mode offline berbasis aturan — isi ANTHROPIC_API_KEY untuk agen AI penuh)*
 
 1. **Turunkan keterlambatan pengiriman.** Pesanan telat menaikkan peluang rating 1–2 bintang sebesar **{drivers.get('Pesanan telat (vs tepat waktu)', 0):.0f} poin persen**. Keterlambatan berkorelasi dengan volume bulanan (r = {late['corr_monthly_orders_vs_late_rate']:.2f}), jadi tambah kapasitas logistik menjelang bulan ramai. Prioritaskan negara bagian {worst_late}. Simulasi: keterlambatan turun 5 poin → omzet bulan depan **{sim_late['change_pct']:+.1f}%**{late_note}.
@@ -260,8 +261,75 @@ def rule_based_recommendations(ctx: DataContext) -> AgentResult:
 3. **Gabungkan pengiriman multi-penjual.** Pesanan dari lebih dari satu penjual menaikkan peluang rating buruk sebesar **{multi:.0f} poin**. Perlu konsolidasi atau komunikasi pengiriman terpisah yang lebih jelas.
 4. **Rencanakan stok dan kapasitas untuk {fcast['target_month']}.** Prediksi omzet **BRL {fcast['forecast_next_month_total']:,.0f}** (model: {fcast['model']}, error backtest ±{fcast['backtest_mape_total']*100:.0f}%).
 
-## Risiko & asumsi
+#### Risiko & asumsi
 - Elastisitas adalah asosiasi dalam kategori dari waktu ke waktu, bukan hasil eksperimen.
 - Model prediksi bulanan punya error backtest sekitar ±{fcast['backtest_mape_total']*100:.0f}%. Lonjakan seperti Black Friday sulit ditangkap karena datanya hanya mencakup satu kali November.
 """
     return AgentResult(text, trace, False)
+
+
+# --------------------------------------------------------------------------- structured brief for the UI
+ROLES = {
+    "CEO / pemilik bisnis": "omzet",
+    "Kepala logistik": "logistik",
+    "Kepala marketing & kategori": "kategori",
+}
+
+
+def decision_brief(ctx: DataContext, role: str = "CEO / pemilik bisnis") -> dict:
+    """Three decision cards + memo, computed from the same tools the agent uses."""
+    late = ctx.get_diagnostics("lateness")
+    frt = ctx.get_diagnostics("freight")
+    rev = ctx.get_diagnostics("reviews")
+    fcast = _clean(ctx.get_forecast(top_n=5))
+    fcast["target_month"] = pd.Timestamp(fcast["target_month"]).strftime("%b %Y")
+    sim_frt = ctx.simulate_scenario(freight_ratio_delta_pp=-2)
+    sim_both = ctx.simulate_scenario(freight_ratio_delta_pp=-2, late_rate_delta_pp=-5)
+    worst_late = [s["customer_state"] for s in _clean(late["worst_states"])[:3]]
+    worst_frt = [s["customer_state"] for s in _clean(frt["states_highest_freight_ratio"])[:3]]
+    late_pp = next(d["effect_pp"] for d in _clean(rev["low_review_drivers_pp"]) if d["driver"].startswith("Pesanan telat"))
+    same = next(d["effect_pct"] for d in _clean(frt["freight_drivers"]) if "negara bagian" in d["driver"])
+    gain = sim_frt["scenario_next_month"] - sim_frt["baseline_next_month"]
+    top_cats = [c["category"] for c in _clean(fcast["by_category"])[:3]]
+    worst_month = _clean(late["worst_months"])[0]
+    worst_month["month"] = pd.Timestamp(worst_month["month"]).strftime("%b %Y")
+
+    cards = {
+        "omzet": dict(kind="good", eyebrow="Keputusan utama",
+                      title=f"Turunkan rasio ongkir 2 poin lewat penjual lokal di {', '.join(worst_frt)}",
+                      text=f"Simulasi: omzet {fcast['target_month']} naik {sim_frt['change_pct']:+.1f}% "
+                           f"(≈ BRL {gain:,.0f}). Penjual satu negara bagian membuat ongkir {abs(same):.0f}% lebih murah."),
+        "logistik": dict(kind="info", eyebrow="Peluang layanan",
+                         title=f"Tambah kapasitas kurir di {', '.join(worst_late)} sebelum bulan ramai",
+                         text=f"Pesanan telat menaikkan peluang rating 1–2 bintang {late_pp:.0f} poin. Puncak telat "
+                              f"terjadi {worst_month['month']} ({worst_month['late_rate']:.0%}) saat volume tinggi "
+                              f"(r = {late['corr_monthly_orders_vs_late_rate']:.2f})."),
+        "kategori": dict(kind="info", eyebrow="Fokus kategori",
+                         title=f"Prioritaskan stok {', '.join(top_cats[:2])} untuk {fcast['target_month']}",
+                         text=f"Tiga kategori terbesar bulan depan: {', '.join(top_cats)}. Total prediksi omzet "
+                              f"BRL {fcast['forecast_next_month_total']:,.0f}."),
+    }
+    first = ROLES.get(role, "omzet")
+    order = [first] + [k for k in ["omzet", "logistik", "kategori"] if k != first]
+    chosen = [dict(cards[k]) for k in order[:2]]
+    chosen[0]["kind"], chosen[0]["eyebrow"] = "good", "Keputusan utama"
+    chosen[1]["kind"] = "info"
+    mo = ctx.monthly
+    hi = mo[mo["late_rate"] > 0.12]
+    chosen.append(dict(kind="warn", eyebrow="Pemicu waspada",
+                       title="Bertindak bila keterlambatan bulanan melewati 12%",
+                       text=f"Di {len(hi)} bulan yang melewati level itu ({', '.join(f'{x:%b %Y}' for x in hi['month'])}), "
+                            f"rating rata-rata turun ke {hi['review'].max():.2f} atau lebih rendah, dibanding "
+                            f"{mo.loc[mo['late_rate'] <= 0.12, 'review'].mean():.2f} di bulan lain. Siapkan kurir cadangan "
+                            "dan kabari pembeli lebih awal."))
+    memo = (f"Prediksi omzet {fcast['target_month']} adalah BRL {fcast['forecast_next_month_total']:,.0f} "
+            f"(error uji mundur ±{fcast['backtest_mape_total'] * 100:.0f}%). Dua tuas yang paling terukur dari data "
+            f"adalah biaya kirim dan ketepatan pengiriman. Kalau rasio ongkir turun 2 poin dan keterlambatan turun "
+            f"5 poin sekaligus, simulasi memperkirakan omzet {sim_both['change_pct']:+.1f}%. Efek ongkir signifikan "
+            f"secara statistik, sedangkan efek keterlambatan terutama terlihat di rating, bukan langsung di omzet. "
+            f"Semua angka adalah asosiasi dari data historis, bukan hasil eksperimen, jadi uji dulu di satu "
+            f"negara bagian sebelum diterapkan menyeluruh.")
+    payload = (f"{ctx.monthly['month'].min():%b %Y}–{ctx.monthly['month'].max():%b %Y}, "
+               f"{int(ctx.monthly['orders'].sum()):,} pesanan, {ctx.fact['category'].nunique()} kategori, "
+               f"model {fc.MODELS[ctx.best_model]}")
+    return {"cards": chosen, "memo": memo, "payload": payload}

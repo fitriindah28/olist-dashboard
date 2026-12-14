@@ -1,5 +1,7 @@
 # 📦 Olist E-Commerce Analytics Dashboard
 
+**🔗 Demo langsung: [olist-dashboard-olist-fitri.streamlit.app](https://olist-dashboard-olist-fitri.streamlit.app)**
+
 Dashboard analitik end-to-end berbasis **data transaksi asli** marketplace Olist (Brasil): ~98 ribu pesanan, Januari 2017 – Agustus 2018. Dashboard ini mencakup empat level analitik:
 
 | Level | Pertanyaan | Implementasi |
